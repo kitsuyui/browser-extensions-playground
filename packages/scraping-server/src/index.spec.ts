@@ -7,6 +7,7 @@ import type {
   ProviderManifest,
   ProviderSnapshot,
 } from '@kitsuyui/browser-extensions-scraping-platform'
+import { PrismaLibSql } from '@prisma/adapter-libsql'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
 
@@ -489,9 +490,13 @@ describe('createScrapingServer', () => {
         error: expect.any(Error),
       })
     )
-    expect((payload?.error as Error).stack).toContain(
-      (payload?.error as Error).message
-    )
+    const error = payload?.error
+    if (!(error instanceof Error)) {
+      throw new Error(
+        'Expected malformed-message log payload to contain an Error'
+      )
+    }
+    expect(error.stack).toContain(error.message)
 
     client.close()
   })
@@ -525,9 +530,13 @@ describe('createScrapingServer', () => {
         error: expect.any(Error),
       })
     )
-    expect((payload?.error as Error).stack).toContain(
-      'Request body must be valid JSON.'
-    )
+    const error = payload?.error
+    if (!(error instanceof Error)) {
+      throw new Error(
+        'Expected request-failure log payload to contain an Error'
+      )
+    }
+    expect(error.stack).toContain('Request body must be valid JSON.')
   })
 
   it('returns 404 when targetClientId is provided but the client is not connected', async () => {
@@ -1037,11 +1046,7 @@ describe('createScrapingServer', () => {
 
     const fallbackStoreFile = path.join(fallbackTempDir, 'fallback.sqlite')
     const prisma = new (await import('@prisma/client')).PrismaClient({
-      datasources: {
-        db: {
-          url: `file:${fallbackStoreFile}`,
-        },
-      },
+      adapter: new PrismaLibSql({ url: `file:${fallbackStoreFile}` }),
     })
 
     await prisma.deterministicSnapshotRecord.create({
