@@ -78,6 +78,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Validate package exports
+        if: matrix.node-version == '24.x'
         run: bun run validate
 
       - name: Test
