@@ -17,7 +17,7 @@
         "esbuild": "^0.28.2",
         "ts-module-isolation": "^1.0.2",
         "tsdown": "^0.20.0",
-        "typedoc": "^0.28.14",
+        "typedoc": "0.28.20",
         "typescript": "^5.9.3",
         "validate-package-exports": "^0.18.0",
         "vite": "8.3.7",
@@ -91,6 +91,9 @@
         "prisma": "^7.10.1",
       },
     },
+  },
+  "patchedDependencies": {
+    "typedoc@0.28.20": "patches/typedoc@0.28.20.patch",
   },
   "overrides": {
     "@biomejs/biome": "2.6.8",
