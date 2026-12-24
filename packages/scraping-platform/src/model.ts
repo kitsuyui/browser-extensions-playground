@@ -1,12 +1,7 @@
 export type ProviderId = string
 
 export type MetricUnit =
-  | 'messages'
-  | 'requests'
-  | 'tokens'
-  | 'credits'
-  | 'percent'
-  | 'unknown'
+  'messages' | 'requests' | 'tokens' | 'credits' | 'percent' | 'unknown'
 
 export type SnapshotMetric = {
   readonly key: string
