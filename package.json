@@ -24,16 +24,16 @@
     "typedoc:server": "python3 -m http.server --directory build/typedocs"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
+    "@biomejs/biome": "^2.6.11",
     "@playwright/test": "^1.65.1",
-    "@swc/core": "^1.13.5",
+    "@swc/core": "^1.16.32",
     "@types/node": "^26.6.5",
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "^0.28.2",
     "ts-module-isolation": "^1.0.2",
     "tsdown": "^0.20.0",
-    "typedoc": "^0.28.14",
+    "typedoc": "0.28.20",
     "typescript": "^5.9.3",
     "validate-package-exports": "^0.18.0",
     "vite": "8.4.1",
@@ -45,9 +45,9 @@
   },
   "overrides": {
     "esbuild": "0.28.2",
-    "@biomejs/biome": "2.6.8",
+    "@biomejs/biome": "2.6.11",
     "effect": "3.22.1",
-    "tar": "8.1.6",
+    "tar": "8.0.2",
     "brace-expansion": "5.0.12",
     "ip-address": "10.7.5",
     "nanoid": "3.3.18",
@@ -56,10 +56,14 @@
     "linkify-it": "5.0.2",
     "deepmerge-ts": "8.0.1",
     "http-cache-semantics": "4.3.0",
-    "minimatch": "10.2.6",
-    "glob": "14.0.9",
-    "postcss-selector-parser": "7.1.7",
+    "postcss-selector-parser": "7.1.8",
+    "mysql2": "3.25.0",
     "source-map-js": "1.2.2",
-    "vite": "8.4.1"
+    "vite": "8.4.1",
+    "glob": "14.0.6",
+    "minimatch": "11.0.20"
+  },
+  "patchedDependencies": {
+    "typedoc@0.28.20": "patches/typedoc@0.28.20.patch"
   }
 }
