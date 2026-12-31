@@ -7,4 +7,4 @@ permissions:
   issues: write
 jobs:
   happy:
-    uses: kitsuyui/gh-actions-workflows/.github/workflows/happy-commit.yml@a44eeb6694f9d64a288891dfcff1c1c57ca75226
+    uses: kitsuyui/gh-actions-workflows/.github/workflows/happy-commit.yml@d43226995ba1b1d188a3ee42d54f05e65445b521
