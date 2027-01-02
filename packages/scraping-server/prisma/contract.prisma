@@ -1,16 +1,15 @@
-generator client {
-  provider = "prisma-client-js"
-}
+// use prisma-8
 
-datasource db {
-  provider = "sqlite"
+capabilities {
+  +sqlite3_39
+  +sqliteDriver
 }
 
 model DeterministicSnapshotRecord {
   id           Int      @id @default(autoincrement())
   provider     String
   snapshotJson String
-  receivedAt   DateTime @default(now())
+  receivedAt   DateTime @onCreate(now())
 
   @@index([provider, receivedAt])
 }
@@ -18,5 +17,5 @@ model DeterministicSnapshotRecord {
 model ProviderManifestRecord {
   provider     String   @id
   manifestJson String
-  updatedAt    DateTime @updatedAt
+  updatedAt    DateTime @onCreate(now()) @onUpdate(now())
 }

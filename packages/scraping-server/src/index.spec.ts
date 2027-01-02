@@ -1,14 +1,14 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-
+import { DatabaseSync } from 'node:sqlite'
 import type {
   ProviderManifest,
   ProviderSnapshot,
 } from '@kitsuyui/browser-extensions-scraping-platform'
-import { PrismaLibSql } from '@prisma/adapter-libsql'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
 
 import { createScrapingServer, PrismaScrapedDataStore } from './index'
@@ -1045,36 +1045,15 @@ describe('createScrapingServer', () => {
     })
 
     const fallbackStoreFile = path.join(fallbackTempDir, 'fallback.sqlite')
-    const prisma = new (await import('@prisma/client')).PrismaClient({
-      adapter: new PrismaLibSql({ url: `file:${fallbackStoreFile}` }),
-    })
-
-    await prisma.deterministicSnapshotRecord.create({
-      data: {
-        provider: 'openai',
-        snapshotJson: JSON.stringify({
-          provider: 'openai',
-          capturedAt: new Date().toISOString(),
-          source: 'dom',
-          confidence: 'medium',
-          rawVersion: 'legacy',
-          metrics: [],
-        }),
-      },
-    })
-    await prisma.providerManifestRecord.create({
-      data: {
-        provider: 'github-copilot',
-        manifestJson: JSON.stringify({
-          id: 'github-copilot',
-          displayName: 'GitHub Copilot',
-          matches: ['https://github.com/settings/copilot/*'],
-          capabilities: ['usage'],
-          debugSelectors: [],
-        }),
-      },
-    })
-    await prisma.$disconnect()
+    const db = new DatabaseSync(fallbackStoreFile)
+    try {
+      db.exec(`
+        INSERT INTO DeterministicSnapshotRecord(provider,snapshotJson) VALUES ('openai','{}');
+        INSERT INTO ProviderManifestRecord(provider,manifestJson) VALUES ('github-copilot','{}');
+      `)
+    } finally {
+      db.close()
+    }
 
     const statusResponse = await fetch(
       `${servers.at(-1)?.listening.url ?? listening.url}/api/status`
@@ -1164,5 +1143,456 @@ describe('Host header validation', () => {
       ws.on('error', reject)
     })
     ws.close()
+  })
+})
+
+describe('SQLite store compatibility', () => {
+  // Startup DDL of the Prisma 7 implementation (main 2fe3c088), verbatim.
+  // Legacy files are built from this copy with node:sqlite alone, so the new
+  // implementation first meets them as an existing store.
+  const legacyStartupDdl = [
+    `
+      CREATE TABLE IF NOT EXISTS "DeterministicSnapshotRecord" (
+        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        "provider" TEXT NOT NULL,
+        "snapshotJson" TEXT NOT NULL,
+        "receivedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `,
+    `
+      CREATE INDEX IF NOT EXISTS "DeterministicSnapshotRecord_provider_receivedAt_idx"
+      ON "DeterministicSnapshotRecord" ("provider", "receivedAt")
+    `,
+    `
+      CREATE TABLE IF NOT EXISTS "ProviderManifestRecord" (
+        "provider" TEXT NOT NULL PRIMARY KEY,
+        "manifestJson" TEXT NOT NULL,
+        "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `,
+  ]
+
+  const legacySnapshot = (
+    provider: string,
+    rawVersion: string
+  ): ProviderSnapshot => ({
+    provider,
+    accountLabel: '利用者',
+    capturedAt: '2025-01-01T00:59:59.000Z',
+    source: 'dom',
+    confidence: 'medium',
+    rawVersion,
+    metrics: [
+      { key: 'codex_5h', label: '使用量', remaining: 12.5, unit: 'percent' },
+    ],
+  })
+
+  // Stored forms: Prisma 7 with libSQL wrote `+00:00` (measured with 7.10.1),
+  // SQLite's CURRENT_TIMESTAMP default has no zone, and one row has an offset.
+  // As text they sort later, 旧, other, tie; as instants 旧, other, later, tie.
+  const legacySnapshotRows = [
+    {
+      snapshotJson: JSON.stringify({
+        ...legacySnapshot('openai', '旧'),
+        note: null,
+      }),
+      receivedAt: '2025-01-01T01:00:00.123+00:00',
+      utc: '2025-01-01T01:00:00.123Z',
+    },
+    {
+      snapshotJson: JSON.stringify(legacySnapshot('openai', 'later'), null, 2),
+      receivedAt: '2025-01-01 22:00:00',
+      utc: '2025-01-01T22:00:00.000Z',
+    },
+    {
+      snapshotJson: JSON.stringify(legacySnapshot('openai', 'tie')),
+      receivedAt: '2025-01-02T07:00:00.000+09:00',
+      utc: '2025-01-01T22:00:00.000Z',
+    },
+    {
+      snapshotJson: JSON.stringify(legacySnapshot('github-copilot', 'other')),
+      receivedAt: '2025-01-01T12:00:00.000+00:00',
+      utc: '2025-01-01T12:00:00.000Z',
+    },
+  ].map((row, index) => ({
+    ...row,
+    id: index + 1,
+    provider: (JSON.parse(row.snapshotJson) as ProviderSnapshot).provider,
+  }))
+
+  const anthropicManifest: ProviderManifest = {
+    ...openAiProviderManifest,
+    id: 'anthropic',
+    displayName: 'Anthropic 日本語',
+  }
+  const legacyManifestRows = [
+    {
+      provider: 'anthropic',
+      manifestJson: JSON.stringify(anthropicManifest, null, 2),
+      updatedAt: '2025-01-01 01:00:00',
+      utc: '2025-01-01T01:00:00.000Z',
+    },
+    {
+      provider: 'openai',
+      manifestJson: JSON.stringify(openAiProviderManifest),
+      updatedAt: '2025-01-01T01:00:00.123+00:00',
+      utc: '2025-01-01T01:00:00.123Z',
+    },
+  ]
+
+  function readStore(file: string) {
+    const db = new DatabaseSync(file, { readOnly: true })
+    try {
+      const all = (sql: string) =>
+        db
+          .prepare(sql)
+          .all()
+          .map((row) => ({ ...row }))
+      return {
+        schema: all(
+          'SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name'
+        ),
+        snapshots: all(
+          'SELECT id, provider, snapshotJson, receivedAt FROM DeterministicSnapshotRecord ORDER BY id'
+        ),
+        manifests: all(
+          'SELECT provider, manifestJson, updatedAt FROM ProviderManifestRecord ORDER BY provider'
+        ),
+        sequence: all('SELECT name, seq FROM sqlite_sequence'),
+        integrity: all('PRAGMA integrity_check'),
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  function execute(file: string, sql: string) {
+    const db = new DatabaseSync(file)
+    try {
+      db.exec(sql)
+    } finally {
+      db.close()
+    }
+  }
+
+  async function sha256(file: string) {
+    return createHash('sha256')
+      .update(await readFile(file))
+      .digest('hex')
+  }
+
+  /**
+   * Builds a Prisma 7 era store outside the project, checks its initial state
+   * and hands out a copy. Nothing here touches the new implementation.
+   */
+  async function createLegacyStore(corruption?: string) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'scraping-legacy-'))
+    const stores: PrismaScrapedDataStore[] = []
+    onTestFinished(async () => {
+      for (const store of stores) await store.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    const legacyFile = path.join(dir, 'legacy.sqlite')
+    const db = new DatabaseSync(legacyFile)
+    try {
+      for (const statement of legacyStartupDdl) db.exec(statement)
+      const insertSnapshot = db.prepare(
+        'INSERT INTO "DeterministicSnapshotRecord" ("provider", "snapshotJson", "receivedAt") VALUES (?, ?, ?)'
+      )
+      for (const row of legacySnapshotRows) {
+        insertSnapshot.run(row.provider, row.snapshotJson, row.receivedAt)
+      }
+      // A deleted newest row: AUTOINCREMENT must never hand out its ID again.
+      insertSnapshot.run('openai', '{}', '2025-01-03T00:00:00.000+00:00')
+      db.exec('DELETE FROM "DeterministicSnapshotRecord" WHERE "id" = 5')
+      const insertManifest = db.prepare(
+        'INSERT INTO "ProviderManifestRecord" ("provider", "manifestJson", "updatedAt") VALUES (?, ?, ?)'
+      )
+      for (const row of legacyManifestRows) {
+        insertManifest.run(row.provider, row.manifestJson, row.updatedAt)
+      }
+    } finally {
+      db.close()
+    }
+
+    expect(readStore(legacyFile)).toEqual({
+      schema: [
+        expect.objectContaining({
+          type: 'table',
+          name: 'DeterministicSnapshotRecord',
+        }),
+        expect.objectContaining({
+          type: 'index',
+          name: 'DeterministicSnapshotRecord_provider_receivedAt_idx',
+          tbl_name: 'DeterministicSnapshotRecord',
+        }),
+        expect.objectContaining({
+          type: 'table',
+          name: 'ProviderManifestRecord',
+        }),
+        expect.objectContaining({
+          type: 'index',
+          name: 'sqlite_autoindex_ProviderManifestRecord_1',
+        }),
+        expect.objectContaining({ type: 'table', name: 'sqlite_sequence' }),
+      ],
+      snapshots: legacySnapshotRows.map(
+        ({ id, provider, snapshotJson, receivedAt }) => ({
+          id,
+          provider,
+          snapshotJson,
+          receivedAt,
+        })
+      ),
+      manifests: legacyManifestRows.map(
+        ({ provider, manifestJson, updatedAt }) => ({
+          provider,
+          manifestJson,
+          updatedAt,
+        })
+      ),
+      sequence: [{ name: 'DeterministicSnapshotRecord', seq: 5 }],
+      integrity: [{ integrity_check: 'ok' }],
+    })
+
+    if (corruption) execute(legacyFile, corruption)
+    const storeFile = path.join(dir, 'store.sqlite')
+    await copyFile(legacyFile, storeFile)
+    return {
+      dir,
+      legacyFile,
+      storeFile,
+      before: readStore(legacyFile),
+      legacyHash: await sha256(legacyFile),
+      open(file = storeFile) {
+        const store = new PrismaScrapedDataStore(file)
+        stores.push(store)
+        return store
+      },
+    }
+  }
+
+  const rawVersions = (
+    records: readonly { snapshot: ProviderSnapshot }[]
+  ): string[] => records.map((record) => record.snapshot.rawVersion)
+
+  it('opens a legacy store for the first time without losing schema, rows or order', async () => {
+    const legacy = await createLegacyStore()
+    const store = legacy.open()
+    await store.load()
+
+    // Schema, row count, IDs, JSON bytes and the ID sequence are untouched;
+    // only the text form of each instant changes.
+    const migrated = readStore(legacy.storeFile)
+    expect(migrated).toEqual({
+      ...legacy.before,
+      snapshots: legacySnapshotRows.map(
+        ({ id, provider, snapshotJson, utc }) => ({
+          id,
+          provider,
+          snapshotJson,
+          receivedAt: utc,
+        })
+      ),
+      manifests: legacyManifestRows.map(({ provider, manifestJson, utc }) => ({
+        provider,
+        manifestJson,
+        updatedAt: utc,
+      })),
+    })
+
+    const [old, later, tie, other] = legacySnapshotRows
+    const history = await store.getHistory({})
+    expect(history).toEqual(
+      [old, other, later, tie].map((row) => ({
+        snapshot: JSON.parse(row.snapshotJson),
+        receivedAt: row.utc,
+      }))
+    )
+    // Both bounds are inclusive, and rows at the same instant keep ID order.
+    expect(
+      rawVersions(
+        await store.getHistory({
+          provider: 'openai',
+          from: old.utc,
+          to: later.utc,
+        })
+      )
+    ).toEqual(['旧', 'later', 'tie'])
+    expect(
+      rawVersions(
+        await store.getHistory({
+          from: '2025-01-01T01:00:00.124Z',
+          to: '2025-01-01T21:59:59.999Z',
+        })
+      )
+    ).toEqual(['other'])
+    expect(
+      rawVersions(await store.getHistory({ from: later.utc, limit: 1 }))
+    ).toEqual(['later'])
+    expect(await store.getLatest({})).toEqual(history[3])
+    expect(await store.getLatest({ provider: 'github-copilot' })).toEqual(
+      history[1]
+    )
+    expect(await store.getLatestAll()).toEqual({
+      'github-copilot': history[1]?.snapshot,
+      openai: history[3]?.snapshot,
+    })
+    expect(await store.listProviderIds()).toEqual([
+      'anthropic',
+      'github-copilot',
+      'openai',
+    ])
+    expect(await store.listProviderManifests()).toEqual([
+      anthropicManifest,
+      openAiProviderManifest,
+    ])
+
+    // New writes continue the ID sequence and sort after every legacy row.
+    const manifest = { ...openAiProviderManifest, displayName: '更新' }
+    const snapshot = legacySnapshot('openai', 'new')
+    const saved = await store.submitDeterministicSnapshot(manifest, snapshot)
+    expect(saved.receivedAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/)
+    const written = readStore(legacy.storeFile)
+    expect(written).toEqual({
+      ...migrated,
+      snapshots: [
+        ...migrated.snapshots,
+        {
+          id: 6,
+          provider: 'openai',
+          snapshotJson: JSON.stringify(snapshot),
+          receivedAt: saved.receivedAt,
+        },
+      ],
+      manifests: [
+        migrated.manifests[0],
+        {
+          provider: 'openai',
+          manifestJson: JSON.stringify(manifest),
+          updatedAt: saved.receivedAt,
+        },
+      ],
+      sequence: [{ name: 'DeterministicSnapshotRecord', seq: 6 }],
+    })
+    expect(await store.getHistory({})).toEqual([...history, saved])
+    expect(await store.getLatest({})).toEqual(saved)
+
+    // A failing insert rolls back the manifest update of the same submit.
+    execute(
+      legacy.storeFile,
+      `CREATE TRIGGER "fail" BEFORE INSERT ON "DeterministicSnapshotRecord" BEGIN SELECT RAISE(ABORT, 'rollback'); END`
+    )
+    await expect(
+      store.submitDeterministicSnapshot(
+        { ...manifest, displayName: 'rolled back' },
+        legacySnapshot('openai', 'rejected')
+      )
+    ).rejects.toThrow()
+    execute(legacy.storeFile, 'DROP TRIGGER "fail"')
+    expect(readStore(legacy.storeFile)).toEqual(written)
+
+    // Restarting changes nothing, and only the copy was ever written.
+    await store.close()
+    const restarted = legacy.open()
+    await restarted.load()
+    expect(readStore(legacy.storeFile)).toEqual(written)
+    expect(await restarted.getHistory({})).toEqual([...history, saved])
+    expect(await restarted.getProviderManifest('openai')).toEqual(manifest)
+    expect(await sha256(legacy.legacyFile)).toBe(legacy.legacyHash)
+  })
+
+  it('lists latest snapshots in the provider order of the Prisma 7 query', async () => {
+    const legacy = await createLegacyStore()
+    const store = legacy.open()
+    await store.load()
+    for (const provider of ['a_b', 'Zeta', 'a1']) {
+      await store.submitDeterministicSnapshot(
+        { ...openAiProviderManifest, id: provider },
+        legacySnapshot(provider, 'order')
+      )
+    }
+
+    // SQLite's binary collation, as measured with Prisma 7.10.1: a locale
+    // order would put `a_b` first and `Zeta` last.
+    expect(Object.keys(await store.getLatestAll())).toEqual([
+      'Zeta',
+      'a1',
+      'a_b',
+      'github-copilot',
+      'openai',
+    ])
+  })
+
+  it.each([
+    [
+      'an impossible date in the manifest table',
+      `UPDATE "ProviderManifestRecord" SET "updatedAt" = '2025-02-30 00:00:00' WHERE "provider" = 'openai'`,
+    ],
+    [
+      'an integer epoch in the snapshot table',
+      `UPDATE "DeterministicSnapshotRecord" SET "receivedAt" = 1735693200123 WHERE "id" = 3`,
+    ],
+    [
+      'sub-millisecond precision in the snapshot table',
+      `UPDATE "DeterministicSnapshotRecord" SET "receivedAt" = '2025-01-01T12:00:00.000123+00:00' WHERE "id" = 4`,
+    ],
+  ])(
+    'leaves a legacy store unchanged when it has %s',
+    async (_case, corruption) => {
+      const legacy = await createLegacyStore(corruption)
+      const store = legacy.open()
+
+      await expect(store.load()).rejects.toThrow(/SQLite timestamp/)
+      // Neither table is partly normalized: the file stays byte-identical.
+      expect(readStore(legacy.storeFile)).toEqual(legacy.before)
+      expect(await sha256(legacy.storeFile)).toBe(legacy.legacyHash)
+      await expect(store.getHistory({})).rejects.toThrow(
+        'Store has not been loaded'
+      )
+    }
+  )
+
+  it.each(['22.13.0', '22.13.1', '22.19.0', '23.11.1', '24.10.0', '25.9.0'])(
+    'refuses Node.js %s before touching a legacy store',
+    async (version) => {
+      const legacy = await createLegacyStore()
+      const actual = Object.getOwnPropertyDescriptor(process.versions, 'node')
+      if (!actual) throw new Error('process.versions.node is missing')
+      Object.defineProperty(process.versions, 'node', {
+        ...actual,
+        value: version,
+      })
+      onTestFinished(() => {
+        Object.defineProperty(process.versions, 'node', actual)
+      })
+      const missingFile = path.join(legacy.dir, 'missing', 'store.sqlite')
+
+      await expect(legacy.open().load()).rejects.toThrow(
+        'SQLite storage requires Node.js ^22.20.0 || ^24.11.0 || >=26.0.0'
+      )
+      await expect(legacy.open(missingFile).load()).rejects.toThrow(
+        'SQLite storage requires Node.js'
+      )
+      expect(await sha256(legacy.storeFile)).toBe(legacy.legacyHash)
+      await expect(readFile(missingFile)).rejects.toThrow(/ENOENT/)
+      await expect(readFile(path.dirname(missingFile))).rejects.toThrow(
+        /ENOENT/
+      )
+    }
+  )
+
+  it('creates new stores with the schema of legacy stores', async () => {
+    const legacy = await createLegacyStore()
+    const freshFile = path.join(legacy.dir, 'fresh.sqlite')
+    await legacy.open(freshFile).load()
+
+    const statements = (file: string) =>
+      readStore(file).schema.map((object) => ({
+        ...object,
+        sql: String(object.sql).replace(/\s+/g, ' '),
+      }))
+    expect(statements(freshFile)).toEqual(statements(legacy.legacyFile))
   })
 })

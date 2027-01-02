@@ -60,6 +60,8 @@
     "includes": [
       "**",
       "!**/node_modules",
+      "!packages/scraping-server/prisma/contract.json",
+      "!packages/scraping-server/prisma/contract.d.ts",
       "!**/dist",
       "!**/build",
       "!**/coverage",
