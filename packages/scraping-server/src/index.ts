@@ -6,15 +6,22 @@ import {
   type ServerResponse,
 } from 'node:http'
 import { dirname, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type {
   ProviderId,
   ProviderManifest,
   ProviderSnapshot,
 } from '@kitsuyui/browser-extensions-scraping-platform'
-import { PrismaLibSql } from '@prisma/adapter-libsql'
-import { PrismaClient } from '@prisma/client'
+import type { SqliteClient } from '@prisma/orm-sqlite/runtime'
+import { contractFromJson } from '@prisma/orm-sqlite/static'
 import { type RawData, type WebSocket, WebSocketServer } from 'ws'
 import { ZodError } from 'zod'
+import type { Contract } from '../prisma/contract.d.ts'
+import contractJson from '../prisma/contract.json' with { type: 'json' }
+import {
+  isSupportedSqliteNodeVersion,
+  SUPPORTED_SQLITE_NODE_RANGE,
+} from './node-support'
 import {
   DEFAULT_SERVER_HOST,
   DEFAULT_SERVER_PORT,
@@ -161,17 +168,39 @@ class InvalidDeterministicLatestQueryError extends Error {
   }
 }
 
-export class PrismaScrapedDataStore {
-  private readonly prisma: PrismaClient
+const contract = contractFromJson<Contract>(contractJson)
 
-  constructor(private readonly databaseFile: string) {
-    const adapter = new PrismaLibSql({ url: `file:${this.databaseFile}` })
-    this.prisma = new PrismaClient({ adapter })
+// SQLite compares DATETIME text lexically. Accept SQLite UTC defaults and
+// Prisma 7 offsets, rejecting invalid calendar dates or sub-ms precision.
+function utcTimestamp(value: unknown): string {
+  const parts =
+    typeof value === 'string' &&
+    /^(\d{4}-\d\d-\d\d)[ T]([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(\.\d{1,3})?(Z|[+-]\d\d:\d\d)?$/.exec(
+      value
+    )
+  if (!parts) throw new Error('Invalid SQLite timestamp')
+  const [, date, hours, minutes, seconds, fraction = '', zone = 'Z'] = parts
+  const local = `${date}T${hours}:${minutes}:${seconds}${fraction}`
+  const instant = new Date(local + zone)
+  if (
+    !Number.isFinite(instant.getTime()) ||
+    !new Date(`${local}Z`).toISOString().startsWith(date)
+  ) {
+    throw new Error('Invalid SQLite timestamp')
   }
+  const utc = instant.toISOString()
+  if (utc.length !== 24 || Date.parse(utc) !== instant.getTime()) {
+    throw new Error('Cannot preserve SQLite timestamp')
+  }
+  return utc
+}
 
-  async load(): Promise<void> {
-    await mkdir(dirname(this.databaseFile), { recursive: true })
-    await this.prisma.$executeRawUnsafe(`
+function initializeStore(file: string) {
+  const db = new DatabaseSync(file)
+  try {
+    db.function('utcTimestamp', { deterministic: true }, utcTimestamp)
+    db.exec('BEGIN IMMEDIATE')
+    db.exec(`
       CREATE TABLE IF NOT EXISTS "DeterministicSnapshotRecord" (
         "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
         "provider" TEXT NOT NULL,
@@ -179,49 +208,88 @@ export class PrismaScrapedDataStore {
         "receivedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
       )
     `)
-    await this.prisma.$executeRawUnsafe(`
+    db.exec(`
       CREATE INDEX IF NOT EXISTS "DeterministicSnapshotRecord_provider_receivedAt_idx"
       ON "DeterministicSnapshotRecord" ("provider", "receivedAt")
     `)
-    await this.prisma.$executeRawUnsafe(`
+    db.exec(`
       CREATE TABLE IF NOT EXISTS "ProviderManifestRecord" (
         "provider" TEXT NOT NULL PRIMARY KEY,
         "manifestJson" TEXT NOT NULL,
         "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
       )
     `)
+
+    db.exec(`
+      UPDATE DeterministicSnapshotRecord SET receivedAt = utcTimestamp(receivedAt)
+      WHERE receivedAt <> utcTimestamp(receivedAt);
+      UPDATE ProviderManifestRecord SET updatedAt = utcTimestamp(updatedAt)
+      WHERE updatedAt <> utcTimestamp(updatedAt);
+      COMMIT;
+    `)
+  } finally {
+    // Closing rolls back the entire initialization if either table failed.
+    db.close()
+  }
+}
+
+export class PrismaScrapedDataStore {
+  private client?: SqliteClient<Contract>
+
+  constructor(private readonly databaseFile: string) {}
+
+  private get prisma() {
+    if (!this.client) throw new Error('Store has not been loaded')
+    return this.client
+  }
+
+  async load(): Promise<void> {
+    // Older node:sqlite versions can commit partial timestamp updates even
+    // when a SQL function throws. Check before touching the store.
+    if (!isSupportedSqliteNodeVersion(process.versions.node)) {
+      throw new Error(
+        `SQLite storage requires Node.js ${SUPPORTED_SQLITE_NODE_RANGE}`
+      )
+    }
+    await mkdir(dirname(this.databaseFile), { recursive: true })
+    // Preserve native ESM default imports in both the ESM and CJS builds.
+    const { default: sqlite } = await import('@prisma/orm-sqlite/runtime')
+    initializeStore(this.databaseFile)
+    this.client ??= sqlite({ contract, path: this.databaseFile })
   }
 
   async submitDeterministicSnapshot(
     providerManifest: ProviderManifest,
     snapshot: ProviderSnapshot
   ): Promise<DeterministicSnapshotRecord> {
-    const record = await this.prisma.$transaction(async (tx) => {
-      await tx.providerManifestRecord.upsert({
-        where: {
-          provider: providerManifest.id,
-        },
-        update: {
-          manifestJson: JSON.stringify(providerManifest),
-        },
-        create: {
-          provider: providerManifest.id,
-          manifestJson: JSON.stringify(providerManifest),
-        },
+    const record = await this.prisma.transaction(async (tx) => {
+      const receivedAt = new Date()
+      const fields = {
+        manifestJson: JSON.stringify(providerManifest),
+        updatedAt: receivedAt,
+      }
+      await tx.orm.ProviderManifestRecord.upsert({
+        update: fields,
+        create: { provider: providerManifest.id, ...fields },
       })
-
-      return tx.deterministicSnapshotRecord.create({
-        data: {
-          provider: snapshot.provider,
-          snapshotJson: JSON.stringify(snapshot),
-        },
+      return tx.orm.DeterministicSnapshotRecord.create({
+        provider: snapshot.provider,
+        snapshotJson: JSON.stringify(snapshot),
+        receivedAt,
       })
     })
+    return { snapshot, receivedAt: record.receivedAt.toISOString() }
+  }
 
-    return {
-      snapshot,
-      receivedAt: record.receivedAt.toISOString(),
-    }
+  private snapshots(provider?: ProviderId) {
+    const rows = this.prisma.orm.DeterministicSnapshotRecord
+    return provider === undefined ? rows : rows.where({ provider })
+  }
+
+  private newestFirst(provider?: ProviderId) {
+    return this.snapshots(provider)
+      .orderBy([(row) => row.receivedAt.desc(), (row) => row.id.desc()])
+      .all()
   }
 
   private toSnapshotRecord(record: {
@@ -251,19 +319,7 @@ export class PrismaScrapedDataStore {
   async getLatest(
     query: DeterministicLatestQuery
   ): Promise<DeterministicSnapshotRecord | null> {
-    const records = await this.prisma.deterministicSnapshotRecord.findMany({
-      where: {
-        provider: query.provider,
-      },
-      orderBy: [
-        {
-          receivedAt: 'desc',
-        },
-        {
-          id: 'desc',
-        },
-      ],
-    })
+    const records = await this.newestFirst(query.provider)
 
     for (const record of records) {
       const snapshotRecord = this.toSnapshotRecord(record)
@@ -279,22 +335,14 @@ export class PrismaScrapedDataStore {
   async getLatestAll(
     query: DeterministicLatestQuery = {}
   ): Promise<Record<ProviderId, ProviderSnapshot>> {
-    const records = await this.prisma.deterministicSnapshotRecord.findMany({
-      where: {
-        provider: query.provider,
-      },
-      orderBy: [
-        {
-          provider: 'asc',
-        },
-        {
-          receivedAt: 'desc',
-        },
-        {
-          id: 'desc',
-        },
-      ],
-    })
+    // Order providers in SQLite, as the Prisma 7 query did, not by locale.
+    const records = await this.snapshots(query.provider)
+      .orderBy([
+        (row) => row.provider.asc(),
+        (row) => row.receivedAt.desc(),
+        (row) => row.id.desc(),
+      ])
+      .all()
 
     const latest = new Map<ProviderId, ProviderSnapshot>()
 
@@ -316,87 +364,51 @@ export class PrismaScrapedDataStore {
   async getHistory(
     query: DeterministicHistoryQuery
   ): Promise<readonly DeterministicSnapshotRecord[]> {
-    const records = await this.prisma.deterministicSnapshotRecord.findMany({
-      where: {
-        provider: query.provider,
-        receivedAt:
-          query.from || query.to
-            ? {
-                gte: query.from ? new Date(query.from) : undefined,
-                lte: query.to ? new Date(query.to) : undefined,
-              }
-            : undefined,
-      },
-      orderBy: [
-        {
-          receivedAt: 'asc',
-        },
-        {
-          id: 'asc',
-        },
-      ],
-      take: query.limit,
-    })
-
-    return records.map((record) => this.toSnapshotRecord(record))
+    let rows = this.snapshots(query.provider)
+    if (query.from) {
+      const from = new Date(query.from)
+      rows = rows.where((row) => row.receivedAt.gte(from))
+    }
+    if (query.to) {
+      const to = new Date(query.to)
+      rows = rows.where((row) => row.receivedAt.lte(to))
+    }
+    rows = rows.orderBy([(row) => row.receivedAt.asc(), (row) => row.id.asc()])
+    if (query.limit !== undefined) rows = rows.limit(query.limit)
+    return (await rows.all()).map((record) => this.toSnapshotRecord(record))
   }
 
   async listProviderIds(): Promise<readonly ProviderId[]> {
-    const manifestRows = await this.prisma.providerManifestRecord.findMany({
-      select: {
-        provider: true,
-      },
-      orderBy: {
-        provider: 'asc',
-      },
-    })
-
-    const manifestProviders = manifestRows.map(
-      (row: { provider: ProviderId }) => row.provider
-    )
-    const snapshotRows = await this.prisma.deterministicSnapshotRecord.findMany(
-      {
-        distinct: ['provider'],
-        select: {
-          provider: true,
-        },
-        orderBy: {
-          provider: 'asc',
-        },
-      }
-    )
-
-    const snapshotProviders = snapshotRows.map(
-      (row: { provider: ProviderId }) => row.provider
-    )
-
-    return [...new Set([...manifestProviders, ...snapshotProviders])].sort()
+    const { ProviderManifestRecord, DeterministicSnapshotRecord } =
+      this.prisma.orm
+    const manifests = await ProviderManifestRecord.select('provider').all()
+    const snapshots = await DeterministicSnapshotRecord.select('provider')
+      .distinct('provider')
+      .all()
+    return [
+      ...new Set([...manifests, ...snapshots].map((row) => row.provider)),
+    ].sort()
   }
 
   async listProviderManifests(): Promise<readonly ProviderManifest[]> {
-    const rows = await this.prisma.providerManifestRecord.findMany({
-      orderBy: {
-        provider: 'asc',
-      },
-    })
-
+    const rows = await this.prisma.orm.ProviderManifestRecord.orderBy((row) =>
+      row.provider.asc()
+    ).all()
     return rows.map((row) => JSON.parse(row.manifestJson) as ProviderManifest)
   }
 
   async getProviderManifest(
     provider: ProviderId
   ): Promise<ProviderManifest | null> {
-    const row = await this.prisma.providerManifestRecord.findUnique({
-      where: {
-        provider,
-      },
-    })
-
+    const row = await this.prisma.orm.ProviderManifestRecord.where({
+      provider,
+    }).first()
     return row ? (JSON.parse(row.manifestJson) as ProviderManifest) : null
   }
 
   async close(): Promise<void> {
-    await this.prisma.$disconnect()
+    await this.client?.close()
+    this.client = undefined
   }
 }
 
